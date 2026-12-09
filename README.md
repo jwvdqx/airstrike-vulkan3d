@@ -51,3 +51,6 @@ Two independent offscreen frame slots permit consecutive unchanged-geometry fram
     build/asvk-render --sequence sequence.txt build/terrain.vert.spv build/terrain.frag.spv final.ppm
 
 The snapshot sequence is a replay transport, not yet a live producer. The game retains its original OpenGL executable; no native presentation or fallback hook is installed.
+
+## Standalone native swapchain preview (Linux/X11)
+Build with libxcb development headers and Vulkan, then append --window before --repeat N. The preview uses an XCB Vulkan surface, FIFO swapchain and GPU blit from the existing offscreen color image. A standalone window is not the original game's window. Presentation is serial while offscreen submissions use two slots; it handles out-of-date/suboptimal surfaces and refreshes the swapchain. Closing the window or pressing a key stops further presentations. Win32/Wayland-native WSI and in-game rendering takeover are not implemented here. The original OpenGL game remains usable independently.

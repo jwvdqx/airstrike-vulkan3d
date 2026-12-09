@@ -10,6 +10,9 @@
 #include <filesystem>
 #include <sstream>
 static void check(VkResult r,const char* s){if(r!=VK_SUCCESS)throw std::runtime_error(std::string(s)+": VkResult="+std::to_string(r));}
+#ifdef ASVK_XCB
+#include "present_xcb.hpp"
+#endif
 struct Buffer {VkBuffer b{};VkDeviceMemory m{};VkDeviceSize capacity{};};
 struct Image {VkImage i{};VkDeviceMemory m{};VkImageView v{};};
 struct FrameSlot {
@@ -20,10 +23,22 @@ struct Renderer {
     VkInstance instance{};VkPhysicalDevice gpu{};VkDevice device{};VkQueue queue{};uint32_t family{};
     VkRenderPass pass{};VkFramebuffer framebuffer{};VkPipelineLayout layout{};VkPipeline pipeline{},alphaPipeline{},addPipeline{};VkShaderModule vs{},fs{};VkCommandPool pool{};VkFence fence{};Buffer vb,ib,readback,staging;Image color,depth,material;VkSampler sampler{};VkDescriptorSetLayout descriptorLayout{};VkDescriptorPool descriptorPool{};VkDescriptorSet descriptor{};
     VkCommandBuffer cmd{};uint32_t w{},h{};std::vector<DrawRange> ranges;bool prepared=false;uint64_t submittedFrames=0;
+    bool windowMode=false;uint64_t presentedFrames=0;
+#ifdef ASVK_XCB
+    Presenter presenter;
+#endif
     FrameSlot spare;bool busy=false;uint64_t geometryUploads=0,geometryHits=0;
     std::vector<SceneVertex> cachedVertices;std::vector<uint32_t> cachedIndices;
     std::vector<uint8_t> cachedTexels;uint32_t cachedLayers{},cachedSize{},cachedMips{};
-    ~Renderer(){if(device){vkDeviceWaitIdle(device);destroySlot(spare);if(fence)vkDestroyFence(device,fence,nullptr);if(pool)vkDestroyCommandPool(device,pool,nullptr);for(auto p:{pipeline,alphaPipeline,addPipeline})if(p)vkDestroyPipeline(device,p,nullptr);if(layout)vkDestroyPipelineLayout(device,layout,nullptr);if(descriptorPool)vkDestroyDescriptorPool(device,descriptorPool,nullptr);if(descriptorLayout)vkDestroyDescriptorSetLayout(device,descriptorLayout,nullptr);if(sampler)vkDestroySampler(device,sampler,nullptr);if(vs)vkDestroyShaderModule(device,vs,nullptr);if(fs)vkDestroyShaderModule(device,fs,nullptr);if(framebuffer)vkDestroyFramebuffer(device,framebuffer,nullptr);if(pass)vkDestroyRenderPass(device,pass,nullptr);for(auto* x:{&color,&depth,&material}){if(x->v)vkDestroyImageView(device,x->v,nullptr);if(x->i)vkDestroyImage(device,x->i,nullptr);if(x->m)vkFreeMemory(device,x->m,nullptr);}for(auto* b:{&vb,&ib,&readback,&staging}){if(b->b)vkDestroyBuffer(device,b->b,nullptr);if(b->m)vkFreeMemory(device,b->m,nullptr);}vkDestroyDevice(device,nullptr);}if(instance)vkDestroyInstance(instance,nullptr);}
+    ~Renderer(){if(device){vkDeviceWaitIdle(device);
+#ifdef ASVK_XCB
+    presenter.destroyDevice();
+#endif
+    destroySlot(spare);if(fence)vkDestroyFence(device,fence,nullptr);if(pool)vkDestroyCommandPool(device,pool,nullptr);for(auto p:{pipeline,alphaPipeline,addPipeline})if(p)vkDestroyPipeline(device,p,nullptr);if(layout)vkDestroyPipelineLayout(device,layout,nullptr);if(descriptorPool)vkDestroyDescriptorPool(device,descriptorPool,nullptr);if(descriptorLayout)vkDestroyDescriptorSetLayout(device,descriptorLayout,nullptr);if(sampler)vkDestroySampler(device,sampler,nullptr);if(vs)vkDestroyShaderModule(device,vs,nullptr);if(fs)vkDestroyShaderModule(device,fs,nullptr);if(framebuffer)vkDestroyFramebuffer(device,framebuffer,nullptr);if(pass)vkDestroyRenderPass(device,pass,nullptr);for(auto* x:{&color,&depth,&material}){if(x->v)vkDestroyImageView(device,x->v,nullptr);if(x->i)vkDestroyImage(device,x->i,nullptr);if(x->m)vkFreeMemory(device,x->m,nullptr);}for(auto* b:{&vb,&ib,&readback,&staging}){if(b->b)vkDestroyBuffer(device,b->b,nullptr);if(b->m)vkFreeMemory(device,b->m,nullptr);}vkDestroyDevice(device,nullptr);} 
+#ifdef ASVK_XCB
+    presenter.destroySurface();
+#endif
+    if(instance)vkDestroyInstance(instance,nullptr);}
     void freeBuffer(Buffer& b){if(b.b)vkDestroyBuffer(device,b.b,nullptr);if(b.m)vkFreeMemory(device,b.m,nullptr);b={};}
     void freeImage(Image& i){if(i.v)vkDestroyImageView(device,i.v,nullptr);if(i.i)vkDestroyImage(device,i.i,nullptr);if(i.m)vkFreeMemory(device,i.m,nullptr);i={};}
     void destroySlot(FrameSlot& s){
@@ -42,8 +57,30 @@ struct Renderer {
     }
     void drain(){waitSlot(fence,busy);waitSlot(spare.fence,spare.busy);}
     uint32_t memory(uint32_t bits,VkMemoryPropertyFlags flags){VkPhysicalDeviceMemoryProperties p{};vkGetPhysicalDeviceMemoryProperties(gpu,&p);for(uint32_t i=0;i<p.memoryTypeCount;i++)if((bits&(1u<<i))&&(p.memoryTypes[i].propertyFlags&flags)==flags)return i;throw std::runtime_error("no compatible memory type");}
-    void init(){VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};app.pApplicationName="AirStrike v17 terrain replay";app.apiVersion=VK_API_VERSION_1_0;VkInstanceCreateInfo ii{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};ii.pApplicationInfo=&app;check(vkCreateInstance(&ii,nullptr,&instance),"create instance");uint32_t n=0;check(vkEnumeratePhysicalDevices(instance,&n,nullptr),"enumerate devices");require(n>0,"no Vulkan physical device");std::vector<VkPhysicalDevice> devices(n);check(vkEnumeratePhysicalDevices(instance,&n,devices.data()),"enumerate devices");
-        for(auto d:devices){uint32_t qn=0;vkGetPhysicalDeviceQueueFamilyProperties(d,&qn,nullptr);std::vector<VkQueueFamilyProperties> qp(qn);vkGetPhysicalDeviceQueueFamilyProperties(d,&qn,qp.data());for(uint32_t j=0;j<qn;j++)if(qp[j].queueCount&&(qp[j].queueFlags&VK_QUEUE_GRAPHICS_BIT)){gpu=d;family=j;break;}if(gpu)break;}require(gpu!=VK_NULL_HANDLE,"no graphics queue");VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(gpu,&props);std::cout<<"Vulkan GPU: "<<props.deviceName<<"\n";float priority=1;VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};q.queueFamilyIndex=family;q.queueCount=1;q.pQueuePriorities=&priority;VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};di.queueCreateInfoCount=1;di.pQueueCreateInfos=&q;check(vkCreateDevice(gpu,&di,nullptr,&device),"create device");vkGetDeviceQueue(device,family,0,&queue);}
+    void init(bool window=false){windowMode=window;
+#ifdef ASVK_XCB
+        if(windowMode)presenter.open(1280,800);
+#else
+        require(!windowMode,"window presentation not compiled");
+#endif
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};app.pApplicationName="AirStrike v17 terrain replay";app.apiVersion=VK_API_VERSION_1_0;VkInstanceCreateInfo ii{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};ii.pApplicationInfo=&app;
+#ifdef ASVK_XCB
+        const char* exts[]={VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_XCB_SURFACE_EXTENSION_NAME};if(windowMode){ii.enabledExtensionCount=2;ii.ppEnabledExtensionNames=exts;}
+#endif
+        check(vkCreateInstance(&ii,nullptr,&instance),"create instance");
+#ifdef ASVK_XCB
+        if(windowMode)presenter.makeSurface(instance);
+#endif
+        uint32_t n=0;check(vkEnumeratePhysicalDevices(instance,&n,nullptr),"enumerate devices");require(n>0,"no Vulkan physical device");std::vector<VkPhysicalDevice> devices(n);check(vkEnumeratePhysicalDevices(instance,&n,devices.data()),"enumerate devices");
+        for(auto d:devices){uint32_t qn=0;vkGetPhysicalDeviceQueueFamilyProperties(d,&qn,nullptr);std::vector<VkQueueFamilyProperties> qp(qn);vkGetPhysicalDeviceQueueFamilyProperties(d,&qn,qp.data());for(uint32_t j=0;j<qn;j++)if(qp[j].queueCount&&(qp[j].queueFlags&VK_QUEUE_GRAPHICS_BIT)){
+#ifdef ASVK_XCB
+            if(windowMode){VkBool32 supported=VK_FALSE;check(vkGetPhysicalDeviceSurfaceSupportKHR(d,j,presenter.surface,&supported),"present support");if(!supported)continue;}
+#endif
+            gpu=d;family=j;break;}if(gpu)break;}require(gpu!=VK_NULL_HANDLE,"no graphics queue");VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(gpu,&props);std::cout<<"Vulkan GPU: "<<props.deviceName<<"\n";float priority=1;VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};q.queueFamilyIndex=family;q.queueCount=1;q.pQueuePriorities=&priority;VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};di.queueCreateInfoCount=1;di.pQueueCreateInfos=&q;const char* dext=VK_KHR_SWAPCHAIN_EXTENSION_NAME;if(windowMode){di.enabledExtensionCount=1;di.ppEnabledExtensionNames=&dext;}check(vkCreateDevice(gpu,&di,nullptr,&device),"create device");vkGetDeviceQueue(device,family,0,&queue);
+#ifdef ASVK_XCB
+        if(windowMode)presenter.attach(gpu,device,queue,family);
+#endif
+    }
     void buffer(Buffer& b,VkDeviceSize size,VkBufferUsageFlags usage,const void* contents=nullptr){VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};ci.size=size;b.capacity=size;ci.usage=usage;ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;check(vkCreateBuffer(device,&ci,nullptr,&b.b),"create buffer");VkMemoryRequirements req{};vkGetBufferMemoryRequirements(device,b.b,&req);VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ma.allocationSize=req.size;ma.memoryTypeIndex=memory(req.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);check(vkAllocateMemory(device,&ma,nullptr,&b.m),"allocate buffer");check(vkBindBufferMemory(device,b.b,b.m,0),"bind buffer");if(contents){void* p;check(vkMapMemory(device,b.m,0,size,0,&p),"map upload");std::memcpy(p,contents,size);vkUnmapMemory(device,b.m);}}
     void image(Image& im,uint32_t w,uint32_t h,VkFormat fmt,VkImageUsageFlags usage,VkImageAspectFlags aspect,uint32_t layers=1,uint32_t mips=1,bool array=false){VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};ci.imageType=VK_IMAGE_TYPE_2D;ci.format=fmt;ci.extent={w,h,1};ci.mipLevels=mips;ci.arrayLayers=layers;ci.samples=VK_SAMPLE_COUNT_1_BIT;ci.tiling=VK_IMAGE_TILING_OPTIMAL;ci.usage=usage;ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;ci.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;check(vkCreateImage(device,&ci,nullptr,&im.i),"create image");VkMemoryRequirements req{};vkGetImageMemoryRequirements(device,im.i,&req);VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ma.allocationSize=req.size;ma.memoryTypeIndex=memory(req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);check(vkAllocateMemory(device,&ma,nullptr,&im.m),"allocate image");check(vkBindImageMemory(device,im.i,im.m,0),"bind image");VkImageViewCreateInfo iv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};iv.image=im.i;iv.viewType=array?VK_IMAGE_VIEW_TYPE_2D_ARRAY:VK_IMAGE_VIEW_TYPE_2D;iv.format=fmt;iv.subresourceRange={aspect,0,mips,0,layers};check(vkCreateImageView(device,&iv,nullptr,&im.v),"image view");}
     VkShaderModule shader(const char* path){std::ifstream f(path,std::ios::binary|std::ios::ate);require(bool(f),"cannot open SPIR-V");auto n=f.tellg();require(n>0&&n%4==0&&n<16*1024*1024,"invalid SPIR-V size");std::vector<uint32_t> words(size_t(n)/4);f.seekg(0);require(bool(f.read(reinterpret_cast<char*>(words.data()),n))&&words[0]==0x07230203,"invalid SPIR-V");VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=size_t(n);ci.pCode=words.data();VkShaderModule m{};check(vkCreateShaderModule(device,&ci,nullptr,&m),"shader module");return m;}
@@ -136,7 +173,10 @@ struct Renderer {
         if(out){
         VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageExtent={w,h,1};vkCmdCopyImageToBuffer(cmd,color.i,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,readback.b,1,&copy);VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.buffer=readback.b;barrier.size=VK_WHOLE_SIZE;vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);
         }
-        submitAndWait(out!=nullptr);++submittedFrames;
+        submitAndWait(out!=nullptr||windowMode);++submittedFrames;
+#ifdef ASVK_XCB
+        if(windowMode&&presenter.present(color.i,w,h))++presentedFrames;
+#endif
         if(!out){rotateSlot();return;}
         void* p;check(vkMapMemory(device,readback.m,0,VK_WHOLE_SIZE,0,&p),"map output");std::ofstream output(out,std::ios::binary);if(output){output<<"P6\n"<<w<<" "<<h<<"\n255\n";auto* bytes=static_cast<const char*>(p);for(size_t i=0;i<size_t(w)*h;i++)output.write(bytes+4*i,3);}vkUnmapMemory(device,readback.m);require(bool(output),"could not write output");std::cout<<"Native Vulkan scene rendered: "<<out<<"\n";rotateSlot();
     }
@@ -172,9 +212,10 @@ static int sequence(const char* manifest,const char* vert,const char* frag,const
 }
 int main(int argc,char** argv){try{
     if(argc==6&&std::string(argv[1])=="--sequence")return sequence(argv[2],argv[3],argv[4],argv[5]);
-    require(argc>=5&&argc<=8,"usage: asvk-render frame.asvk terrain.vert.spv terrain.frag.spv output.ppm [scene.asvs] [--repeat N]");
-    int arg=5;const char* scenePath=nullptr;uint32_t repeat=1;
-    if(arg<argc&&std::string(argv[arg])!="--repeat")scenePath=argv[arg++];
+    require(argc>=5&&argc<=9,"usage: asvk-render frame.asvk terrain.vert.spv terrain.frag.spv output.ppm [scene.asvs] [--repeat N]");
+    int arg=5;const char* scenePath=nullptr;uint32_t repeat=1;bool window=false;
+    if(arg<argc&&std::string(argv[arg]).rfind("--",0)!=0)scenePath=argv[arg++];
+    if(arg<argc&&std::string(argv[arg])=="--window"){window=true;++arg;}
     if(arg<argc){
         require(std::string(argv[arg++])=="--repeat"&&arg<argc,"expected --repeat N");
         std::string s=argv[arg++];require(!s.empty()&&s.size()<=3&&s.find_first_not_of("0123456789")==std::string::npos,"invalid repeat count");
@@ -182,10 +223,11 @@ int main(int argc,char** argv){try{
     }
     require(arg==argc,"unexpected arguments");
     auto f=readFrame(argv[1]);auto scene=scenePath?readScene(scenePath):fallbackScene(f);
-    Renderer r;r.init();r.prepare(scene,1280,800,argv[2],argv[3]);
+    Renderer r;r.init(window);r.prepare(scene,1280,800,argv[2],argv[3]);
     auto start=std::chrono::steady_clock::now();
     for(uint32_t i=0;i<repeat;i++)r.drawFrame(f.h,i+1==repeat?argv[4]:nullptr);
     r.drain();
+    if(window){std::cout<<"Presented "<<r.presentedFrames<<" swapchain frames\n";require(r.presentedFrames>0,"no frames presented");}
     auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
     std::cout<<"Persistent replay: "<<r.submittedFrames<<" frames, one texture upload, "<<ms<<" ms total (includes final readback)\n";
     return 0;

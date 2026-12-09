@@ -11,7 +11,7 @@ jobs:
       - name: Install SDK and CPU Vulkan driver
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ libvulkan-dev glslang-tools spirv-tools mesa-vulkan-drivers vulkan-validationlayers vulkan-tools python3 python3-numpy python3-pil
+          sudo apt-get install -y cmake g++ libvulkan-dev glslang-tools spirv-tools mesa-vulkan-drivers vulkan-validationlayers vulkan-tools python3 python3-numpy python3-pil libxcb1-dev xvfb xauth
           echo "VK_ICD_FILENAMES=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)" >> "$GITHUB_ENV"
           echo 'VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation' >> "$GITHUB_ENV"
       - name: Build native renderer and shaders
@@ -66,6 +66,14 @@ jobs:
           build/asvk-render --sequence build/moved-only.txt build/terrain.vert.spv build/terrain.frag.spv build/moved.ppm
           cmp build/sequence.ppm build/moved.ppm
           ! cmp -s build/synthetic.ppm build/sequence.ppm
+      - name: Validate native XCB swapchain
+        shell: bash
+        run: |
+          set -o pipefail
+          xvfb-run -a build/asvk-render build/synthetic.asvk build/terrain.vert.spv build/terrain.frag.spv build/window.ppm build/synthetic.asvs --window --repeat 4 2>&1 | tee build/window.log
+          ! grep -E 'Validation Error|VUID-' build/window.log
+          grep -E 'Presented [1-4] swapchain frames' build/window.log
+          cmp build/synthetic.ppm build/window.ppm
       - name: Validate replay runner
         run: |
           python3 vulkan17/tools/replay.py --build build --frame build/synthetic.asvk --scene build/synthetic.asvs --out build/replay-test --reference build/synthetic.ppm --max-mae 0
@@ -86,6 +94,7 @@ jobs:
             modern/v17_capture_format.h
             build/vulkan.log
             build/sequence.log
+            build/window.log
             build/sequence.ppm
             build/persistent.log
             build/compiler-persistent.log
