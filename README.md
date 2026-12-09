@@ -11,3 +11,22 @@ build/asvk-render build/synthetic.asvk build/terrain.vert.spv build/terrain.frag
 python3 vulkan17/tests/check_render.py build/synthetic.ppm
 ```
 CI uses Lavapipe, validation layers, synthetic terrain, texture-array mipmaps, cutouts, alpha and additive depth tests. This is an offscreen replay, not a playable native Vulkan engine yet. The live bridge, scene compiler import and swapchain integration are separate milestones.
+
+## Alpha 4: private gameplay replay
+The source-only repository does not contain the original MDL/ASTX scene compiler or
+game assets. Recover/import the existing compiler before claiming full scene parity.
+Use an ASVS scene generated from the same capture by that compiler; an ASVK alone
+contains model draw records but not the model mesh/texture data. Do not upload
+captures, scene binaries, or replay reports containing asset names to public CI.
+
+Run locally (use a new output directory each time):
+
+    python3 vulkan17/tools/replay.py --build build --frame /path/frame.asvk --scene /path/scene.asvs --out /tmp/asvk-replay
+
+The tool validates both binary formats, reports draw-record queues and asset names,
+hashes inputs, runs Vulkan, checks output structure and saves logs and report.json.
+For a same-resolution P6 reference image, optionally add --reference FILE and
+--max-mae N (mean absolute 8-bit RGB error). No threshold is assumed for game scenes.
+--terrain-only is explicitly incomplete and must not be treated as full replay.
+Successful replay does not prove model completeness, visual parity or live gameplay.
+CI tests this runner exclusively with generated synthetic data.

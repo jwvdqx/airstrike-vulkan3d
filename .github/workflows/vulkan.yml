@@ -36,6 +36,12 @@ jobs:
           build/asvk-render build/synthetic.asvk build/terrain.vert.spv build/terrain.frag.spv build/synthetic.ppm build/synthetic.asvs 2>&1 | tee build/vulkan.log
           ! grep -E 'Validation Error|VUID-' build/vulkan.log
           python3 vulkan17/tests/check_render.py build/synthetic.ppm
+      - name: Validate replay runner
+        run: |
+          python3 vulkan17/tools/replay.py --build build --frame build/synthetic.asvk --scene build/synthetic.asvs --out build/replay-test --reference build/synthetic.ppm --max-mae 0
+          python3 vulkan17/tests/check_render.py build/replay-test/replay.ppm
+          python3 vulkan17/tools/replay.py --build build --frame build/synthetic.asvk --terrain-only --out build/terrain-test
+          if python3 vulkan17/tools/replay.py --build build --frame build/synthetic.asvk --out build/invalid-test; then exit 1; fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -45,3 +51,5 @@ jobs:
             build/*.spv
             build/synthetic.ppm
             build/vulkan.log
+            build/replay-test/
+            build/terrain-test/
