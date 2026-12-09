@@ -35,3 +35,11 @@ For a same-resolution P6 reference image, optionally add --reference FILE and
 --terrain-only is explicitly incomplete and must not be treated as full replay.
 Successful replay does not prove model completeness, visual parity or live gameplay.
 CI tests this runner exclusively with generated synthetic data.
+
+## Alpha 5 foundation: persistent offscreen submission
+
+The Vulkan renderer now separates one-time scene preparation and texture upload from per-frame submission. Pipelines, descriptors, buffers, images, command pool and fence persist. Each frame resets and records the command buffer, updates camera/environment push constants and submits; the repeat CLI only reads back the final frame. This is a serial, static-scene replay, not live integration or a performance benchmark. Changed scene geometry, camera-dependent transparent sorting, multiple frames in flight, resize and presentation remain future work.
+
+    build/asvk-render frame.asvk build/terrain.vert.spv build/terrain.frag.spv final.ppm scene.asvs --repeat 12
+
+CI compares repeated renders byte-for-byte with single-frame baselines for both synthetic scenes and checks validation logs. Real captures remain local.

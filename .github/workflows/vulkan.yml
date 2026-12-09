@@ -43,6 +43,18 @@ jobs:
       - name: Replay compiled scene
         run: |
           python3 vulkan17/tools/replay.py --build build --frame build/compiler.asvk --scene build/compiler.asvs --out build/compiler-replay
+      - name: Test persistent native frame submission
+        shell: bash
+        run: |
+          set -o pipefail
+          build/asvk-render build/synthetic.asvk build/terrain.vert.spv build/terrain.frag.spv build/repeated.ppm build/synthetic.asvs --repeat 12 2>&1 | tee build/persistent.log
+          ! grep -E 'Validation Error|VUID-' build/persistent.log
+          grep -F 'Persistent replay: 12 frames, one texture upload' build/persistent.log
+          cmp build/synthetic.ppm build/repeated.ppm
+          build/asvk-render build/compiler.asvk build/terrain.vert.spv build/terrain.frag.spv build/compiler-repeated.ppm build/compiler.asvs --repeat 8 2>&1 | tee build/compiler-persistent.log
+          ! grep -E 'Validation Error|VUID-' build/compiler-persistent.log
+          cmp build/compiler-replay/replay.ppm build/compiler-repeated.ppm
+          if build/asvk-render build/synthetic.asvk build/terrain.vert.spv build/terrain.frag.spv build/invalid.ppm --repeat 0; then exit 1; fi
       - name: Validate replay runner
         run: |
           python3 vulkan17/tools/replay.py --build build --frame build/synthetic.asvk --scene build/synthetic.asvs --out build/replay-test --reference build/synthetic.ppm --max-mae 0
@@ -58,5 +70,8 @@ jobs:
             build/*.spv
             build/synthetic.ppm
             build/vulkan.log
+            build/persistent.log
+            build/compiler-persistent.log
+            build/repeated.ppm
             build/replay-test/
             build/terrain-test/
