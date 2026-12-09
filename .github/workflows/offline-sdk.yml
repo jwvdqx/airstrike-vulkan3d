@@ -1,0 +1,40 @@
+name: Debian 13 offline Vulkan SDK
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  offline-sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Download Debian 13 amd64 SDK and software ICD packages
+        run: |
+          mkdir -p offline
+          docker run --rm -v "$PWD/offline:/out" debian:13-slim sh -ec '
+            apt-get update
+            apt-get -y --no-install-recommends --download-only install libvulkan-dev libvulkan1 mesa-vulkan-drivers glslang-tools spirv-tools vulkan-tools vulkan-validationlayers
+            cp /var/cache/apt/archives/*.deb /out/
+            cd /out
+            sha256sum *.deb > SHA256SUMS
+          '
+      - name: Add offline instructions
+        run: |
+          cat > offline/README.txt <<'EOF'
+          Debian 13 (trixie) amd64 offline Vulkan SDK and Mesa drivers.
+          Verify SHA256SUMS with sha256sum -c SHA256SUMS.
+          On a disposable matching Debian 13 system, run:
+            sudo apt-get --no-download install ./*.deb
+          Select Lavapipe using:
+            export VK_ICD_FILENAMES=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+            vulkaninfo --summary
+          Do NOT install these packages into SteamOS or other distributions.
+          For non-root use, extract packages into a private prefix using dpkg-deb -x;
+          adjust ICD JSON library_path and LD_LIBRARY_PATH for the private prefix.
+          The target must already have a compatible Debian 13 base and C++ compiler.
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debian13-amd64-vulkan-offline
+          path: offline/
+          retention-days: 14
+          compression-level: 0
