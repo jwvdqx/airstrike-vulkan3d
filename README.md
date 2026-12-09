@@ -13,8 +13,13 @@ python3 vulkan17/tests/check_render.py build/synthetic.ppm
 CI uses Lavapipe, validation layers, synthetic terrain, texture-array mipmaps, cutouts, alpha and additive depth tests. This is an offscreen replay, not a playable native Vulkan engine yet. The live bridge, scene compiler import and swapchain integration are separate milestones.
 
 ## Alpha 4: private gameplay replay
-The source-only repository does not contain the original MDL/ASTX scene compiler or
-game assets. Recover/import the existing compiler before claiming full scene parity.
+The recovered MDL/ASTX compiler is now in vulkan17/tools/compile_scene.py.
+Install Python 3, NumPy and Pillow. Game assets remain local.
+
+    python3 vulkan17/tools/compile_scene.py frame.asvk data.zip scene.asvs --tiles terrain.astx --size 512
+
+Optional --overrides ZIP applies loose assets. Missing terrain tiles use diagnostic
+colors; unsupported geometry is counted in the JSON report. No full parity claim.
 Use an ASVS scene generated from the same capture by that compiler; an ASVK alone
 contains model draw records but not the model mesh/texture data. Do not upload
 captures, scene binaries, or replay reports containing asset names to public CI.
