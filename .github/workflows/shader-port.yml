@@ -1,0 +1,15 @@
+name: Modern shader library compilation
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  post-shaders:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y glslang-tools spirv-tools python3
+      - run: python3 vulkan17/tools/port_shaders.py --out build/shader-port --program bloom --program display --program ui
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modern-post-shaders
+          path: build/shader-port/
