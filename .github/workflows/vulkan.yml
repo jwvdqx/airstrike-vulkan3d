@@ -74,6 +74,28 @@ jobs:
           ! grep -E 'Validation Error|VUID-' build/window.log
           grep -E 'Presented [1-4] swapchain frames' build/window.log
           cmp build/synthetic.ppm build/window.ppm
+      - name: Validate stream protocol and atlas replacement
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 - <<'PY'
+          import pathlib, struct
+          p=pathlib.Path('build/synthetic.asvs')
+          d=bytearray(p.read_bytes()); nv,ni=struct.unpack_from('<II',d,12)
+          off=32+nv*48+ni*4; d[off]=255-d[off]
+          pathlib.Path('build/changed-atlas.asvs').write_bytes(d)
+          PY
+          printf 'build/synthetic.asvk build/synthetic.asvs\nbuild/synthetic.asvk build/changed-atlas.asvs\nbuild/synthetic.asvk build/synthetic.asvs\n' | build/asvk-render --stream build/terrain.vert.spv build/terrain.frag.spv --output build/stream.ppm 2>&1 | tee build/stream.log
+          ! grep -E 'Validation Error|VUID-' build/stream.log
+          grep -F 'Stream: 3 frames, 3 atlas uploads, 1 geometry uploads, 2 geometry hits' build/stream.log
+          printf 'build/synthetic.asvk build/synthetic.asvs\n' | build/asvk-render --stream build/terrain.vert.spv build/terrain.frag.spv --output build/stream-reference.ppm
+          cmp build/stream.ppm build/stream-reference.ppm
+          mkdir -p build/game-fixture
+          cp build/compiler.asvk build/game-fixture/v17-stream-frame.asvk
+          cp build/compiler.astx build/game-fixture/v17-stream-terrain.astx
+          xvfb-run -a python3 vulkan17/tools/stream_preview.py --game build/game-fixture --assets build/compiler-assets.zip --build build --frames 1 --size 128 --output build/bridge.ppm 2>&1 | tee build/bridge.log
+          ! grep -E 'Validation Error|VUID-' build/bridge.log
+          grep -F 'ASVK_FRAME_OK 1 1' build/bridge.log
       - name: Validate replay runner
         run: |
           python3 vulkan17/tools/replay.py --build build --frame build/synthetic.asvk --scene build/synthetic.asvs --out build/replay-test --reference build/synthetic.ppm --max-mae 0
@@ -89,6 +111,11 @@ jobs:
             build/*.spv
             build/synthetic.ppm
             vulkan17/src/
+            vulkan17/tools/
+            modern/remaster_assets.py
+            modern/cutout_material.h
+            build/stream.log
+            build/bridge.log
             vulkan17/shaders/
             vulkan17/CMakeLists.txt
             modern/v17_capture_format.h

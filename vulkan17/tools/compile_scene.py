@@ -62,8 +62,10 @@ def resolve(a,n,relative=''):
 def tris(rows):
     j=np.arange(64);return np.stack([rows[:,j+(j&1)],rows[:,j+1-(j&1)],rows[:,j+2]],axis=-1).reshape(-1)
 
-def compile_scene(args):
-    h,p,n,idx,models=frame(args.frame); a=assets(args.assets,args.overrides); tile_tex,tiles=read_tiles(args.tiles,len(idx)//8,h[8]) if args.tiles else ({},{})
+def compile_scene(args, asset_db=None, mesh_cache=None, image_cache=None, quiet=False):
+    if mesh_cache is None: mesh_cache={}
+    if image_cache is None: image_cache={}
+    h,p,n,idx,models=frame(args.frame); a=assets(args.assets,args.overrides) if asset_db is None else asset_db; tile_tex,tiles=read_tiles(args.tiles,len(idx)//8,h[8]) if args.tiles else ({},{})
     layers=[Image.new('RGBA',(args.size,args.size),'white')]; cache={}; vv=[];ii=[]; translucent=[]; count=0; report={'captured_tiles':len(tiles),'total_tiles':len(idx)//8,'models_in_capture':len(models),'models_rendered':0,'alpha_models':0,'additive_models':0,'skipped_models':{},'preview_texture':args.preview_texture}
     masks=set(re.findall(r'"([^"\n]+\.tga)"',(pathlib.Path(__file__).resolve().parents[2]/'modern/cutout_material.h').read_text()))
     def layer(key,image):
@@ -72,7 +74,9 @@ def compile_scene(args):
             cache[key]=len(layers); layers.append(image.convert('RGBA').resize((args.size,args.size),Image.Resampling.LANCZOS))
         return cache[key]
     def image_for(key):
-        with Image.open(io.BytesIO(a[key])) as im:return im.convert('RGBA').transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        if key not in image_cache:
+            with Image.open(io.BytesIO(a[key])) as im: image_cache[key]=im.convert('RGBA').transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        return image_cache[key]
     preview=-1
     if args.preview_texture:
         t=resolve(a,args.preview_texture);need(t is not None,'preview texture not found');preview=layer(t,image_for(t))
@@ -98,18 +102,21 @@ def compile_scene(args):
         elif flags & 4 and not(blend==2 and '/weapons/' in path):reason='special/no-depth geometry'
         else:
             try:
-                v,uv,faces,norm,_=parse_model(a[key]); t=resolve(a,skin,key) if skin else resolve(a,name(a[key][12:76]),key)
+                if key not in mesh_cache:
+                    v,uv,faces,norm,_=parse_model(a[key])
+                    pairs=np.stack([faces[:,:3].ravel(),faces[:,3:].ravel()],axis=1);unique,ind=np.unique(pairs,axis=0,return_inverse=True)
+                    mesh_cache[key]=(v[unique[:,0]],uv[unique[:,1]],norm[unique[:,0]],ind)
+                v,uv,norm,ind=mesh_cache[key]; t=resolve(a,skin,key) if skin else resolve(a,name(a[key][12:76]),key)
                 if not t:reason='missing/ambiguous texture'
                 elif blend not in (0,1,2):reason='unsupported blend mode'
                 else:
                     transform=np.array(m[5:21],dtype=np.float64).reshape(4,4).T;need(np.isfinite(transform).all() and np.allclose(transform[3],[0,0,0,1]),'invalid model transform')
                     normal_matrix=np.linalg.inv(transform[:3,:3]).T
-                    pairs=np.stack([faces[:,:3].ravel(),faces[:,3:].ravel()],axis=1);unique,ind=np.unique(pairs,axis=0,return_inverse=True)
-                    pos=v[unique[:,0]]@transform[:3,:3].T+transform[:3,3];nn=norm[unique[:,0]]@normal_matrix.T;nn/=np.maximum(np.linalg.norm(nn,axis=1,keepdims=True),1e-10)
+                    pos=v@transform[:3,:3].T+transform[:3,3];nn=norm@normal_matrix.T;nn/=np.maximum(np.linalg.norm(nn,axis=1,keepdims=True),1e-10)
                     l=layer(t,image_for(t)) if t not in cache else cache[t]
                     mode=1 if t.rsplit('/',1)[-1] in masks and blend<=1 else 2 if blend==1 else 3 if blend==2 else 0
                     depth=-float(view[2,:3]@pos.mean(axis=0)+view[2,3])
-                    add(pos,nn,uv[unique[:,1]],(l,mode,1,1),ind,depth);report['models_rendered']+=1
+                    add(pos,nn,uv,(l,mode,1,1),ind,depth);report['models_rendered']+=1
                     if mode==2:report['alpha_models']+=1
                     if mode==3:report['additive_models']+=1
             except (ValueError,UnicodeError,np.linalg.LinAlgError,OSError) as e:
@@ -124,7 +131,9 @@ def compile_scene(args):
             sz=max(1,args.size>>mip)
             for im in layers:f.write((im if mip==0 else im.resize((sz,sz),Image.Resampling.BOX)).tobytes())
     report.update(vertices=len(vertices),triangles=len(indices)//3,layers=len(layers),texture_size=args.size,mip_levels=mips)
-    pathlib.Path(str(args.out)+'.json').write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report,indent=2))
+    pathlib.Path(str(args.out)+'.json').write_text(json.dumps(report,indent=2)+'\n')
+    if not quiet:print(json.dumps(report,indent=2))
+    return report
 
 if __name__=='__main__':
     ap=argparse.ArgumentParser();ap.add_argument('frame');ap.add_argument('assets',help='original data.zip with pak0/1/2');ap.add_argument('out');ap.add_argument('--tiles');ap.add_argument('--overrides',action='append',default=[]);ap.add_argument('--preview-texture',help='explicit approximate material for uncaptured tiles');ap.add_argument('--size',type=int,choices=(128,256,512,1024),default=512);compile_scene(ap.parse_args())

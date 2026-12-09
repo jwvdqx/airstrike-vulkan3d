@@ -54,3 +54,10 @@ The snapshot sequence is a replay transport, not yet a live producer. The game r
 
 ## Standalone native swapchain preview (Linux/X11)
 Build with libxcb development headers and Vulkan, then append --window before --repeat N. The preview uses an XCB Vulkan surface, FIFO swapchain and GPU blit from the existing offscreen color image. A standalone window is not the original game's window. Presentation is serial while offscreen submissions use two slots; it handles out-of-date/suboptimal surfaces and refreshes the swapchain. Closing the window or pressing a key stops further presentations. Win32/Wayland-native WSI and in-game rendering takeover are not implemented here. The original OpenGL game remains usable independently.
+
+## Experimental sampled live preview
+Apply the guarded patch vulkan17/tools/patch_capture_stream.py to the private Alpha 3 source tree, then rebuild using its modern/build.py and original executable. In the game's modern.ini [Modern], set VulkanStream=3 for one snapshot per 30 world frames (1..9 = every 10..90 frames, 0 disables). F10 capture remains available. The game continues OpenGL; the producer publishes a matching stamped ASVK/ASTX pair through temporary files. On a Linux desktop, run:
+
+    python3 vulkan17/tools/stream_preview.py --game /path/to/game --assets /path/to/data.zip --build build
+
+NumPy/Pillow required. The consumer validates captures, keeps a CPU mesh and decoded texture cache, and sends complete snapshots to a persistent Vulkan process. The XCB preview uses its own native swapchain; atlas replacement no longer destroys the device or window. Close/stop the preview or disable VulkanStream to return to ordinary OpenGL gameplay. This is not an in-game renderer switch: GL capture/readback remains expensive, live throughput and correctness have not been measured in the actual game, and the native renderer is still missing UI, lighting, particles and special geometry.

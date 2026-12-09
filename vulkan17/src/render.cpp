@@ -27,7 +27,7 @@ struct Renderer {
 #ifdef ASVK_XCB
     Presenter presenter;
 #endif
-    FrameSlot spare;bool busy=false;uint64_t geometryUploads=0,geometryHits=0;
+    FrameSlot spare;bool busy=false;uint64_t geometryUploads=0,geometryHits=0,atlasUploads=0;
     std::vector<SceneVertex> cachedVertices;std::vector<uint32_t> cachedIndices;
     std::vector<uint8_t> cachedTexels;uint32_t cachedLayers{},cachedSize{},cachedMips{};
     ~Renderer(){if(device){vkDeviceWaitIdle(device);
@@ -136,7 +136,7 @@ struct Renderer {
         ca.commandPool=spare.pool;check(vkAllocateCommandBuffers(device,&ca,&spare.cmd),"second command buffer");
         check(vkCreateFence(device,&fc,nullptr,&spare.fence),"second fence");
         cachedVertices=scene.vertices;cachedIndices=scene.indices;cachedTexels=scene.texels;
-        cachedLayers=scene.layers;cachedSize=scene.size;cachedMips=scene.mips;geometryUploads=1;
+        cachedLayers=scene.layers;cachedSize=scene.size;cachedMips=scene.mips;geometryUploads=1;atlasUploads=1;
         prepared=true;
     }
     bool sameAtlas(const Scene& s)const{
@@ -150,8 +150,33 @@ struct Renderer {
         void* p;check(vkMapMemory(device,b.m,0,size,0,&p),"map dynamic geometry");
         std::memcpy(p,data,size);vkUnmapMemory(device,b.m);
     }
+    void replaceAtlas(const Scene& scene){
+        if(sameAtlas(scene))return;
+        drain();check(vkResetCommandPool(device,pool,0),"reset atlas commands");
+        // Descriptor set and pipeline layout remain stable. No window/device teardown.
+        freeImage(material);if(sampler){vkDestroySampler(device,sampler,nullptr);sampler=VK_NULL_HANDLE;}
+        VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(gpu,&props);
+        require(scene.size<=props.limits.maxImageDimension2D&&scene.layers<=props.limits.maxImageArrayLayers,"atlas exceeds GPU limits");
+        image(material,scene.size,scene.size,VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_ASPECT_COLOR_BIT,scene.layers,scene.mips,true);
+        buffer(staging,scene.texels.size(),VK_BUFFER_USAGE_TRANSFER_SRC_BIT,scene.texels.data());
+        VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};si.magFilter=si.minFilter=VK_FILTER_LINEAR;si.mipmapMode=VK_SAMPLER_MIPMAP_MODE_LINEAR;si.addressModeU=si.addressModeV=si.addressModeW=VK_SAMPLER_ADDRESS_MODE_REPEAT;si.maxLod=float(scene.mips-1);check(vkCreateSampler(device,&si,nullptr,&sampler),"replacement sampler");
+        beginCommands();
+        VkImageMemoryBarrier texBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};texBarrier.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;texBarrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;texBarrier.srcQueueFamilyIndex=texBarrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;texBarrier.image=material.i;texBarrier.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,scene.mips,0,scene.layers};texBarrier.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&texBarrier);
+        std::vector<VkBufferImageCopy> uploads;VkDeviceSize byteOffset=0;for(uint32_t mip=0;mip<scene.mips;mip++){uint32_t dim=std::max(1u,scene.size>>mip);VkBufferImageCopy region{};region.bufferOffset=byteOffset;region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,mip,0,scene.layers};region.imageExtent={dim,dim,1};uploads.push_back(region);byteOffset+=VkDeviceSize(dim)*dim*scene.layers*4;}require(byteOffset==scene.texels.size(),"material mip size mismatch");vkCmdCopyBufferToImage(cmd,staging.b,material.i,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,uint32_t(uploads.size()),uploads.data());texBarrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;texBarrier.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;texBarrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;texBarrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,0,nullptr,0,nullptr,1,&texBarrier);
+
+        submitAndWait();check(vkResetCommandPool(device,pool,0),"reset atlas upload");freeBuffer(staging);
+        VkDescriptorImageInfo info{sampler,material.v,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=descriptor;wr.dstBinding=0;wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;wr.pImageInfo=&info;vkUpdateDescriptorSets(device,1,&wr,0,nullptr);
+        cachedTexels=scene.texels;cachedLayers=scene.layers;cachedSize=scene.size;cachedMips=scene.mips;++atlasUploads;
+    }
+    bool windowOpen(){
+#ifdef ASVK_XCB
+        return !windowMode||presenter.poll();
+#else
+        return !windowMode;
+#endif
+    }
     void updateGeometry(const Scene& s){
-        require(prepared&&sameAtlas(s),"atlas change requires renderer rebuild");
+        require(prepared,"prepare scene first");replaceAtlas(s);
         bool v=s.vertices.size()!=cachedVertices.size()||std::memcmp(s.vertices.data(),cachedVertices.data(),s.vertices.size()*sizeof(SceneVertex));
         bool i=s.indices!=cachedIndices;
         if(!v&&!i){++geometryHits;return;}
@@ -196,21 +221,44 @@ static int sequence(const char* manifest,const char* vert,const char* frag,const
         require(entries.size()<=600,"too many sequence entries");
     }
     require(!entries.empty(),"empty sequence");
-    std::unique_ptr<Renderer> r;uint64_t atlases=0,uploads=0,hits=0;
+    std::unique_ptr<Renderer> r;
     for(size_t i=0;i<entries.size();i++){
         const auto& e=entries[i];auto frame=readFrame(e.first.c_str());auto s=readScene(e.second.c_str());
         sortTransparency(s,frame.h.view);
-        if(!r||!r->sameAtlas(s)){
-            if(r){r->drain();uploads+=r->geometryUploads;hits+=r->geometryHits;r.reset();}
-            r=std::make_unique<Renderer>();r->init();r->prepare(s,1280,800,vert,frag);++atlases;
-        }else r->updateGeometry(s);
+        if(!r){r=std::make_unique<Renderer>();r->init();r->prepare(s,1280,800,vert,frag);}
+        else r->updateGeometry(s);
         r->drawFrame(frame.h,i+1==entries.size()?out:nullptr);
     }
-    r->drain();uploads+=r->geometryUploads;hits+=r->geometryHits;
-    std::cout<<"Sequence: "<<entries.size()<<" frames, "<<atlases<<" atlas uploads, "<<uploads<<" geometry uploads, "<<hits<<" geometry hits, 2 frame slots\n";
+    r->drain();
+    std::cout<<"Sequence: "<<entries.size()<<" frames, "<<r->atlasUploads<<" atlas uploads, "<<r->geometryUploads<<" geometry uploads, "<<r->geometryHits<<" geometry hits, 2 frame slots\n";
+    return 0;
+}
+// One complete frame/scene pair per stdin line; synchronous acknowledgement
+// permits the producer to reuse its temporary files without races.
+static int streamFrames(int argc,char** argv){
+    require(argc>=4,"usage: asvk-render --stream vert.spv frag.spv [--window] [--output file.ppm]");
+    bool window=false;const char* output=nullptr;
+    for(int i=4;i<argc;i++){
+        std::string a=argv[i];if(a=="--window")window=true;
+        else if(a=="--output"&&i+1<argc)output=argv[++i];else throw std::runtime_error("unknown stream argument");
+    }
+    std::unique_ptr<Renderer> r;std::string line;uint64_t count=0;
+    while(std::getline(std::cin,line)){
+        if(line.empty())continue;
+        if(r&&!r->windowOpen())break;
+        std::istringstream row(line);std::string f,s,extra;
+        require(bool(row>>std::quoted(f)>>std::quoted(s))&&!(row>>extra),"invalid stream entry");
+        auto frame=readFrame(f.c_str());auto scene=readScene(s.c_str());sortTransparency(scene,frame.h.view);
+        if(!r){r=std::make_unique<Renderer>();r->init(window);r->prepare(scene,1280,800,argv[2],argv[3]);}
+        else r->updateGeometry(scene);
+        r->drawFrame(frame.h,output);
+        std::cout<<"ASVK_FRAME_OK "<<++count<<" "<<r->presentedFrames<<std::endl;
+    }
+    if(r){r->drain();std::cout<<"Stream: "<<count<<" frames, "<<r->atlasUploads<<" atlas uploads, "<<r->geometryUploads<<" geometry uploads, "<<r->geometryHits<<" geometry hits\n";}
     return 0;
 }
 int main(int argc,char** argv){try{
+    if(argc>=2&&std::string(argv[1])=="--stream")return streamFrames(argc,argv);
     if(argc==6&&std::string(argv[1])=="--sequence")return sequence(argv[2],argv[3],argv[4],argv[5]);
     require(argc>=5&&argc<=9,"usage: asvk-render frame.asvk terrain.vert.spv terrain.frag.spv output.ppm [scene.asvs] [--repeat N]");
     int arg=5;const char* scenePath=nullptr;uint32_t repeat=1;bool window=false;
