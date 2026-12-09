@@ -43,3 +43,11 @@ The Vulkan renderer now separates one-time scene preparation and texture upload 
     build/asvk-render frame.asvk build/terrain.vert.spv build/terrain.frag.spv final.ppm scene.asvs --repeat 12
 
 CI compares repeated renders byte-for-byte with single-frame baselines for both synthetic scenes and checks validation logs. Real captures remain local.
+
+## Dynamic snapshots (Alpha 5)
+
+Two independent offscreen frame slots permit consecutive unchanged-geometry frames to be queued before waiting. Geometry changes wait for both slots and update existing host-visible mesh buffers (grow only when required). Atlas bytes are compared exactly; changed atlases rebuild the renderer. This is a single resident atlas and whole-scene geometry cache, not a per-mesh GPU instance cache. Transparent triangles are stably sorted by current eye depth in sequence mode (centroid approximation). Each manifest line specifies a complete ASVK and matching ASVS, relative to the manifest location; quote paths containing spaces. Render the final frame:
+
+    build/asvk-render --sequence sequence.txt build/terrain.vert.spv build/terrain.frag.spv final.ppm
+
+The snapshot sequence is a replay transport, not yet a live producer. The game retains its original OpenGL executable; no native presentation or fallback hook is installed.

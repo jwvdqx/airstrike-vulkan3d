@@ -21,3 +21,22 @@ inline std::vector<DrawRange> drawRanges(const Scene& s){
  require(!(transparent&&mode==0),"opaque geometry after transparency");transparent|=mode>=2;
  if(out.empty()||out.back().mode!=mode)out.push_back({i,3,mode});else out.back().count+=3;}return out;
 }
+
+// Reorder only transparent triangles. Opaque/cutout order remains unchanged.
+// Eye space -Z is forward in the captured OpenGL camera.
+inline void sortTransparency(Scene& s,const float* view){
+    struct Tri {uint32_t a,b,c;double depth;};
+    std::vector<uint32_t> opaque;opaque.reserve(s.indices.size());
+    std::vector<Tri> transparent;
+    for(size_t i=0;i<s.indices.size();i+=3){
+        uint32_t a=s.indices[i],b=s.indices[i+1],c=s.indices[i+2];
+        if(s.vertices[a].mat[1]<2){opaque.insert(opaque.end(),{a,b,c});continue;}
+        double d=0;
+        for(auto index:{a,b,c}){const auto& p=s.vertices[index].p;
+            d-=double(view[2])*p[0]+double(view[6])*p[1]+double(view[10])*p[2]+view[14];}
+        transparent.push_back({a,b,c,d});
+    }
+    std::stable_sort(transparent.begin(),transparent.end(),[](const Tri& a,const Tri& b){return a.depth>b.depth;});
+    for(auto t:transparent)opaque.insert(opaque.end(),{t.a,t.b,t.c});
+    s.indices.swap(opaque);
+}

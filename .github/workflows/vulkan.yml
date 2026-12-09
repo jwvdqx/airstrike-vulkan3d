@@ -55,6 +55,17 @@ jobs:
           ! grep -E 'Validation Error|VUID-' build/compiler-persistent.log
           cmp build/compiler-replay/replay.ppm build/compiler-repeated.ppm
           if build/asvk-render build/synthetic.asvk build/terrain.vert.spv build/terrain.frag.spv build/invalid.ppm --repeat 0; then exit 1; fi
+      - name: Test dynamic geometry and two frame slots
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 vulkan17/tests/make_sequence.py build
+          build/asvk-render --sequence build/sequence.txt build/terrain.vert.spv build/terrain.frag.spv build/sequence.ppm 2>&1 | tee build/sequence.log
+          ! grep -E 'Validation Error|VUID-' build/sequence.log
+          grep -F '4 frames, 1 atlas uploads, 2 geometry uploads, 2 geometry hits, 2 frame slots' build/sequence.log
+          build/asvk-render --sequence build/moved-only.txt build/terrain.vert.spv build/terrain.frag.spv build/moved.ppm
+          cmp build/sequence.ppm build/moved.ppm
+          ! cmp -s build/synthetic.ppm build/sequence.ppm
       - name: Validate replay runner
         run: |
           python3 vulkan17/tools/replay.py --build build --frame build/synthetic.asvk --scene build/synthetic.asvs --out build/replay-test --reference build/synthetic.ppm --max-mae 0
@@ -69,7 +80,13 @@ jobs:
             build/asvk-render
             build/*.spv
             build/synthetic.ppm
+            vulkan17/src/
+            vulkan17/shaders/
+            vulkan17/CMakeLists.txt
+            modern/v17_capture_format.h
             build/vulkan.log
+            build/sequence.log
+            build/sequence.ppm
             build/persistent.log
             build/compiler-persistent.log
             build/repeated.ppm

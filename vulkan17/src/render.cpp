@@ -5,32 +5,61 @@
 #include <cstddef>
 #include <chrono>
 #include <string>
+#include <memory>
+#include <iomanip>
+#include <filesystem>
+#include <sstream>
 static void check(VkResult r,const char* s){if(r!=VK_SUCCESS)throw std::runtime_error(std::string(s)+": VkResult="+std::to_string(r));}
-struct Buffer {VkBuffer b{};VkDeviceMemory m{};};
+struct Buffer {VkBuffer b{};VkDeviceMemory m{};VkDeviceSize capacity{};};
 struct Image {VkImage i{};VkDeviceMemory m{};VkImageView v{};};
+struct FrameSlot {
+    VkFramebuffer framebuffer{}; VkCommandPool pool{}; VkCommandBuffer cmd{}; VkFence fence{};
+    Buffer readback; Image color,depth; bool busy=false;
+};
 struct Renderer {
     VkInstance instance{};VkPhysicalDevice gpu{};VkDevice device{};VkQueue queue{};uint32_t family{};
     VkRenderPass pass{};VkFramebuffer framebuffer{};VkPipelineLayout layout{};VkPipeline pipeline{},alphaPipeline{},addPipeline{};VkShaderModule vs{},fs{};VkCommandPool pool{};VkFence fence{};Buffer vb,ib,readback,staging;Image color,depth,material;VkSampler sampler{};VkDescriptorSetLayout descriptorLayout{};VkDescriptorPool descriptorPool{};VkDescriptorSet descriptor{};
     VkCommandBuffer cmd{};uint32_t w{},h{};std::vector<DrawRange> ranges;bool prepared=false;uint64_t submittedFrames=0;
-    ~Renderer(){if(device){vkDeviceWaitIdle(device);if(fence)vkDestroyFence(device,fence,nullptr);if(pool)vkDestroyCommandPool(device,pool,nullptr);for(auto p:{pipeline,alphaPipeline,addPipeline})if(p)vkDestroyPipeline(device,p,nullptr);if(layout)vkDestroyPipelineLayout(device,layout,nullptr);if(descriptorPool)vkDestroyDescriptorPool(device,descriptorPool,nullptr);if(descriptorLayout)vkDestroyDescriptorSetLayout(device,descriptorLayout,nullptr);if(sampler)vkDestroySampler(device,sampler,nullptr);if(vs)vkDestroyShaderModule(device,vs,nullptr);if(fs)vkDestroyShaderModule(device,fs,nullptr);if(framebuffer)vkDestroyFramebuffer(device,framebuffer,nullptr);if(pass)vkDestroyRenderPass(device,pass,nullptr);for(auto* x:{&color,&depth,&material}){if(x->v)vkDestroyImageView(device,x->v,nullptr);if(x->i)vkDestroyImage(device,x->i,nullptr);if(x->m)vkFreeMemory(device,x->m,nullptr);}for(auto* b:{&vb,&ib,&readback,&staging}){if(b->b)vkDestroyBuffer(device,b->b,nullptr);if(b->m)vkFreeMemory(device,b->m,nullptr);}vkDestroyDevice(device,nullptr);}if(instance)vkDestroyInstance(instance,nullptr);}
+    FrameSlot spare;bool busy=false;uint64_t geometryUploads=0,geometryHits=0;
+    std::vector<SceneVertex> cachedVertices;std::vector<uint32_t> cachedIndices;
+    std::vector<uint8_t> cachedTexels;uint32_t cachedLayers{},cachedSize{},cachedMips{};
+    ~Renderer(){if(device){vkDeviceWaitIdle(device);destroySlot(spare);if(fence)vkDestroyFence(device,fence,nullptr);if(pool)vkDestroyCommandPool(device,pool,nullptr);for(auto p:{pipeline,alphaPipeline,addPipeline})if(p)vkDestroyPipeline(device,p,nullptr);if(layout)vkDestroyPipelineLayout(device,layout,nullptr);if(descriptorPool)vkDestroyDescriptorPool(device,descriptorPool,nullptr);if(descriptorLayout)vkDestroyDescriptorSetLayout(device,descriptorLayout,nullptr);if(sampler)vkDestroySampler(device,sampler,nullptr);if(vs)vkDestroyShaderModule(device,vs,nullptr);if(fs)vkDestroyShaderModule(device,fs,nullptr);if(framebuffer)vkDestroyFramebuffer(device,framebuffer,nullptr);if(pass)vkDestroyRenderPass(device,pass,nullptr);for(auto* x:{&color,&depth,&material}){if(x->v)vkDestroyImageView(device,x->v,nullptr);if(x->i)vkDestroyImage(device,x->i,nullptr);if(x->m)vkFreeMemory(device,x->m,nullptr);}for(auto* b:{&vb,&ib,&readback,&staging}){if(b->b)vkDestroyBuffer(device,b->b,nullptr);if(b->m)vkFreeMemory(device,b->m,nullptr);}vkDestroyDevice(device,nullptr);}if(instance)vkDestroyInstance(instance,nullptr);}
+    void freeBuffer(Buffer& b){if(b.b)vkDestroyBuffer(device,b.b,nullptr);if(b.m)vkFreeMemory(device,b.m,nullptr);b={};}
+    void freeImage(Image& i){if(i.v)vkDestroyImageView(device,i.v,nullptr);if(i.i)vkDestroyImage(device,i.i,nullptr);if(i.m)vkFreeMemory(device,i.m,nullptr);i={};}
+    void destroySlot(FrameSlot& s){
+        if(s.fence)vkDestroyFence(device,s.fence,nullptr);
+        if(s.pool)vkDestroyCommandPool(device,s.pool,nullptr);
+        if(s.framebuffer)vkDestroyFramebuffer(device,s.framebuffer,nullptr);
+        freeImage(s.color);freeImage(s.depth);freeBuffer(s.readback);s={};
+    }
+    void rotateSlot(){
+        std::swap(framebuffer,spare.framebuffer);std::swap(pool,spare.pool);std::swap(cmd,spare.cmd);
+        std::swap(fence,spare.fence);std::swap(readback,spare.readback);
+        std::swap(color,spare.color);std::swap(depth,spare.depth);std::swap(busy,spare.busy);
+    }
+    void waitSlot(VkFence f,bool& pending){
+        if(pending){check(vkWaitForFences(device,1,&f,VK_TRUE,UINT64_MAX),"wait frame slot");pending=false;}
+    }
+    void drain(){waitSlot(fence,busy);waitSlot(spare.fence,spare.busy);}
     uint32_t memory(uint32_t bits,VkMemoryPropertyFlags flags){VkPhysicalDeviceMemoryProperties p{};vkGetPhysicalDeviceMemoryProperties(gpu,&p);for(uint32_t i=0;i<p.memoryTypeCount;i++)if((bits&(1u<<i))&&(p.memoryTypes[i].propertyFlags&flags)==flags)return i;throw std::runtime_error("no compatible memory type");}
     void init(){VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};app.pApplicationName="AirStrike v17 terrain replay";app.apiVersion=VK_API_VERSION_1_0;VkInstanceCreateInfo ii{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};ii.pApplicationInfo=&app;check(vkCreateInstance(&ii,nullptr,&instance),"create instance");uint32_t n=0;check(vkEnumeratePhysicalDevices(instance,&n,nullptr),"enumerate devices");require(n>0,"no Vulkan physical device");std::vector<VkPhysicalDevice> devices(n);check(vkEnumeratePhysicalDevices(instance,&n,devices.data()),"enumerate devices");
         for(auto d:devices){uint32_t qn=0;vkGetPhysicalDeviceQueueFamilyProperties(d,&qn,nullptr);std::vector<VkQueueFamilyProperties> qp(qn);vkGetPhysicalDeviceQueueFamilyProperties(d,&qn,qp.data());for(uint32_t j=0;j<qn;j++)if(qp[j].queueCount&&(qp[j].queueFlags&VK_QUEUE_GRAPHICS_BIT)){gpu=d;family=j;break;}if(gpu)break;}require(gpu!=VK_NULL_HANDLE,"no graphics queue");VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(gpu,&props);std::cout<<"Vulkan GPU: "<<props.deviceName<<"\n";float priority=1;VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};q.queueFamilyIndex=family;q.queueCount=1;q.pQueuePriorities=&priority;VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};di.queueCreateInfoCount=1;di.pQueueCreateInfos=&q;check(vkCreateDevice(gpu,&di,nullptr,&device),"create device");vkGetDeviceQueue(device,family,0,&queue);}
-    void buffer(Buffer& b,VkDeviceSize size,VkBufferUsageFlags usage,const void* contents=nullptr){VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};ci.size=size;ci.usage=usage;ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;check(vkCreateBuffer(device,&ci,nullptr,&b.b),"create buffer");VkMemoryRequirements req{};vkGetBufferMemoryRequirements(device,b.b,&req);VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ma.allocationSize=req.size;ma.memoryTypeIndex=memory(req.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);check(vkAllocateMemory(device,&ma,nullptr,&b.m),"allocate buffer");check(vkBindBufferMemory(device,b.b,b.m,0),"bind buffer");if(contents){void* p;check(vkMapMemory(device,b.m,0,size,0,&p),"map upload");std::memcpy(p,contents,size);vkUnmapMemory(device,b.m);}}
+    void buffer(Buffer& b,VkDeviceSize size,VkBufferUsageFlags usage,const void* contents=nullptr){VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};ci.size=size;b.capacity=size;ci.usage=usage;ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;check(vkCreateBuffer(device,&ci,nullptr,&b.b),"create buffer");VkMemoryRequirements req{};vkGetBufferMemoryRequirements(device,b.b,&req);VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ma.allocationSize=req.size;ma.memoryTypeIndex=memory(req.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);check(vkAllocateMemory(device,&ma,nullptr,&b.m),"allocate buffer");check(vkBindBufferMemory(device,b.b,b.m,0),"bind buffer");if(contents){void* p;check(vkMapMemory(device,b.m,0,size,0,&p),"map upload");std::memcpy(p,contents,size);vkUnmapMemory(device,b.m);}}
     void image(Image& im,uint32_t w,uint32_t h,VkFormat fmt,VkImageUsageFlags usage,VkImageAspectFlags aspect,uint32_t layers=1,uint32_t mips=1,bool array=false){VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};ci.imageType=VK_IMAGE_TYPE_2D;ci.format=fmt;ci.extent={w,h,1};ci.mipLevels=mips;ci.arrayLayers=layers;ci.samples=VK_SAMPLE_COUNT_1_BIT;ci.tiling=VK_IMAGE_TILING_OPTIMAL;ci.usage=usage;ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;ci.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;check(vkCreateImage(device,&ci,nullptr,&im.i),"create image");VkMemoryRequirements req{};vkGetImageMemoryRequirements(device,im.i,&req);VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ma.allocationSize=req.size;ma.memoryTypeIndex=memory(req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);check(vkAllocateMemory(device,&ma,nullptr,&im.m),"allocate image");check(vkBindImageMemory(device,im.i,im.m,0),"bind image");VkImageViewCreateInfo iv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};iv.image=im.i;iv.viewType=array?VK_IMAGE_VIEW_TYPE_2D_ARRAY:VK_IMAGE_VIEW_TYPE_2D;iv.format=fmt;iv.subresourceRange={aspect,0,mips,0,layers};check(vkCreateImageView(device,&iv,nullptr,&im.v),"image view");}
     VkShaderModule shader(const char* path){std::ifstream f(path,std::ios::binary|std::ios::ate);require(bool(f),"cannot open SPIR-V");auto n=f.tellg();require(n>0&&n%4==0&&n<16*1024*1024,"invalid SPIR-V size");std::vector<uint32_t> words(size_t(n)/4);f.seekg(0);require(bool(f.read(reinterpret_cast<char*>(words.data()),n))&&words[0]==0x07230203,"invalid SPIR-V");VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=size_t(n);ci.pCode=words.data();VkShaderModule m{};check(vkCreateShaderModule(device,&ci,nullptr,&m),"shader module");return m;}
     void beginCommands(){
+        waitSlot(fence,busy);
         check(vkResetCommandPool(device,pool,0),"reset command pool");
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         check(vkBeginCommandBuffer(cmd,&begin),"begin command");
     }
-    void submitAndWait(){
+    void submitAndWait(bool wait=true){
         check(vkEndCommandBuffer(cmd),"end command");
         check(vkResetFences(device,1,&fence),"reset fence");
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&cmd;
         check(vkQueueSubmit(queue,1,&submit,fence),"submit");
-        check(vkWaitForFences(device,1,&fence,VK_TRUE,UINT64_MAX),"wait fence");
+        busy=true;if(wait)waitSlot(fence,busy);
     }
     void prepare(const Scene& scene,uint32_t width,uint32_t height,const char* vert,const char* frag){
         require(device&&!prepared&&!pool,"renderer must be initialized and prepared only once");
@@ -60,7 +89,40 @@ struct Renderer {
         // Upload completes before releasing temporary host staging memory.
         check(vkResetCommandPool(device,pool,0),"reset upload commands");
         vkDestroyBuffer(device,staging.b,nullptr);vkFreeMemory(device,staging.m,nullptr);staging={};
+        // Independent color/depth/framebuffer, readback and command resources for slot 2.
+        image(spare.color,w,h,rgba,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT,VK_IMAGE_ASPECT_COLOR_BIT);
+        image(spare.depth,w,h,zfmt,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,VK_IMAGE_ASPECT_DEPTH_BIT);
+        buffer(spare.readback,VkDeviceSize(w)*h*4,VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        VkImageView spareViews[]={spare.color.v,spare.depth.v};fb.pAttachments=spareViews;
+        check(vkCreateFramebuffer(device,&fb,nullptr,&spare.framebuffer),"second framebuffer");
+        check(vkCreateCommandPool(device,&cp,nullptr,&spare.pool),"second command pool");
+        ca.commandPool=spare.pool;check(vkAllocateCommandBuffers(device,&ca,&spare.cmd),"second command buffer");
+        check(vkCreateFence(device,&fc,nullptr,&spare.fence),"second fence");
+        cachedVertices=scene.vertices;cachedIndices=scene.indices;cachedTexels=scene.texels;
+        cachedLayers=scene.layers;cachedSize=scene.size;cachedMips=scene.mips;geometryUploads=1;
         prepared=true;
+    }
+    bool sameAtlas(const Scene& s)const{
+        return cachedLayers==s.layers&&cachedSize==s.size&&cachedMips==s.mips&&cachedTexels==s.texels;
+    }
+    void updateBuffer(Buffer& b,VkDeviceSize size,VkBufferUsageFlags usage,const void* data){
+        if(size>b.capacity){
+            freeBuffer(b);VkDeviceSize capacity=size+size/4;
+            buffer(b,capacity,usage);
+        }
+        void* p;check(vkMapMemory(device,b.m,0,size,0,&p),"map dynamic geometry");
+        std::memcpy(p,data,size);vkUnmapMemory(device,b.m);
+    }
+    void updateGeometry(const Scene& s){
+        require(prepared&&sameAtlas(s),"atlas change requires renderer rebuild");
+        bool v=s.vertices.size()!=cachedVertices.size()||std::memcmp(s.vertices.data(),cachedVertices.data(),s.vertices.size()*sizeof(SceneVertex));
+        bool i=s.indices!=cachedIndices;
+        if(!v&&!i){++geometryHits;return;}
+        // GPU may still read shared mesh buffers from both frame slots.
+        drain();
+        if(v){updateBuffer(vb,s.vertices.size()*sizeof(SceneVertex),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,s.vertices.data());cachedVertices=s.vertices;}
+        if(i){updateBuffer(ib,s.indices.size()*4,VK_BUFFER_USAGE_INDEX_BUFFER_BIT,s.indices.data());cachedIndices=s.indices;}
+        ranges=drawRanges(s);++geometryUploads;
     }
     // Same static scene and render extent; per-frame camera/environment constants
     // are independent of persistent pipelines, textures and mesh buffers.
@@ -74,12 +136,42 @@ struct Renderer {
         if(out){
         VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageExtent={w,h,1};vkCmdCopyImageToBuffer(cmd,color.i,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,readback.b,1,&copy);VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.buffer=readback.b;barrier.size=VK_WHOLE_SIZE;vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);
         }
-        submitAndWait();++submittedFrames;
-        if(!out)return;
-        void* p;check(vkMapMemory(device,readback.m,0,VK_WHOLE_SIZE,0,&p),"map output");std::ofstream output(out,std::ios::binary);if(output){output<<"P6\n"<<w<<" "<<h<<"\n255\n";auto* bytes=static_cast<const char*>(p);for(size_t i=0;i<size_t(w)*h;i++)output.write(bytes+4*i,3);}vkUnmapMemory(device,readback.m);require(bool(output),"could not write output");std::cout<<"Native Vulkan scene rendered: "<<out<<"\n";
+        submitAndWait(out!=nullptr);++submittedFrames;
+        if(!out){rotateSlot();return;}
+        void* p;check(vkMapMemory(device,readback.m,0,VK_WHOLE_SIZE,0,&p),"map output");std::ofstream output(out,std::ios::binary);if(output){output<<"P6\n"<<w<<" "<<h<<"\n255\n";auto* bytes=static_cast<const char*>(p);for(size_t i=0;i<size_t(w)*h;i++)output.write(bytes+4*i,3);}vkUnmapMemory(device,readback.m);require(bool(output),"could not write output");std::cout<<"Native Vulkan scene rendered: "<<out<<"\n";rotateSlot();
     }
 };
+// Sequence input: each line contains two std::quoted paths, relative to the
+// manifest directory or absolute. A complete capture/scene pair is required.
+static int sequence(const char* manifest,const char* vert,const char* frag,const char* out){
+    std::ifstream in(manifest);require(bool(in),"cannot open sequence manifest");
+    std::filesystem::path dir=std::filesystem::absolute(manifest).parent_path();
+    std::vector<std::pair<std::string,std::string>> entries;
+    std::string line;
+    while(std::getline(in,line)){
+        if(line.empty()||line[0]=='#')continue;
+        std::istringstream row(line);std::string f,s,extra;
+        require(bool(row>>std::quoted(f)>>std::quoted(s))&&!(row>>extra),"invalid sequence entry");
+        entries.emplace_back((dir/f).string(),(dir/s).string());
+        require(entries.size()<=600,"too many sequence entries");
+    }
+    require(!entries.empty(),"empty sequence");
+    std::unique_ptr<Renderer> r;uint64_t atlases=0,uploads=0,hits=0;
+    for(size_t i=0;i<entries.size();i++){
+        const auto& e=entries[i];auto frame=readFrame(e.first.c_str());auto s=readScene(e.second.c_str());
+        sortTransparency(s,frame.h.view);
+        if(!r||!r->sameAtlas(s)){
+            if(r){r->drain();uploads+=r->geometryUploads;hits+=r->geometryHits;r.reset();}
+            r=std::make_unique<Renderer>();r->init();r->prepare(s,1280,800,vert,frag);++atlases;
+        }else r->updateGeometry(s);
+        r->drawFrame(frame.h,i+1==entries.size()?out:nullptr);
+    }
+    r->drain();uploads+=r->geometryUploads;hits+=r->geometryHits;
+    std::cout<<"Sequence: "<<entries.size()<<" frames, "<<atlases<<" atlas uploads, "<<uploads<<" geometry uploads, "<<hits<<" geometry hits, 2 frame slots\n";
+    return 0;
+}
 int main(int argc,char** argv){try{
+    if(argc==6&&std::string(argv[1])=="--sequence")return sequence(argv[2],argv[3],argv[4],argv[5]);
     require(argc>=5&&argc<=8,"usage: asvk-render frame.asvk terrain.vert.spv terrain.frag.spv output.ppm [scene.asvs] [--repeat N]");
     int arg=5;const char* scenePath=nullptr;uint32_t repeat=1;
     if(arg<argc&&std::string(argv[arg])!="--repeat")scenePath=argv[arg++];
@@ -93,6 +185,7 @@ int main(int argc,char** argv){try{
     Renderer r;r.init();r.prepare(scene,1280,800,argv[2],argv[3]);
     auto start=std::chrono::steady_clock::now();
     for(uint32_t i=0;i<repeat;i++)r.drawFrame(f.h,i+1==repeat?argv[4]:nullptr);
+    r.drain();
     auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
     std::cout<<"Persistent replay: "<<r.submittedFrames<<" frames, one texture upload, "<<ms<<" ms total (includes final readback)\n";
     return 0;
