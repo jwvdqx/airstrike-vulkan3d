@@ -61,3 +61,9 @@ Apply the guarded patch vulkan17/tools/patch_capture_stream.py to the private Al
     python3 vulkan17/tools/stream_preview.py --game /path/to/game --assets /path/to/data.zip --build build
 
 NumPy/Pillow required. The consumer validates captures, keeps a CPU mesh and decoded texture cache, and sends complete snapshots to a persistent Vulkan process. The XCB preview uses its own native swapchain; atlas replacement no longer destroys the device or window. Close/stop the preview or disable VulkanStream to return to ordinary OpenGL gameplay. This is not an in-game renderer switch: GL capture/readback remains expensive, live throughput and correctness have not been measured in the actual game, and the native renderer is still missing UI, lighting, particles and special geometry.
+
+## Texture fidelity and natural-light preview
+
+The offline scene compiler now defaults to 1024-square texture layers. Native-size RGBA sources bypass resampling, and the atlas budget uses the exact mip byte count. Larger scenes may exceed the 192 MiB cap; use an explicit smaller size until heterogeneous GPU texture storage is available. The live preview retains its lower-resolution performance-oriented setting. Hardware anisotropic filtering up to 8x is enabled when supported.
+
+The replay renderer defaults to linear-light diffuse shading with modest normal-dependent sky/ground fill, directional sunlight and linear-light fog. Set ASVK_LIGHTING=legacy to reproduce the old shading approximation. This is not real global illumination: shadow maps, irradiance visibility/bounce and HDR compositing remain separate host integration work. No procedural detail or full-screen sharpening is forced onto artwork. Additive materials keep the existing emissive path. The existing pixel regression tests explicitly select legacy shading; an additional test checks natural-light directional contrast.

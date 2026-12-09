@@ -70,8 +70,12 @@ def compile_scene(args, asset_db=None, mesh_cache=None, image_cache=None, quiet=
     masks=set(re.findall(r'"([^"\n]+\.tga)"',(pathlib.Path(__file__).resolve().parents[2]/'modern/cutout_material.h').read_text()))
     def layer(key,image):
         if key not in cache:
-            need(len(layers)<min(256, (192*1024**2)//(args.size**2*4*2)), 'texture layer/memory budget exceeded; lower --size')
-            cache[key]=len(layers); layers.append(image.convert('RGBA').resize((args.size,args.size),Image.Resampling.LANCZOS))
+            bytes_per_layer=sum(max(1,args.size>>m)**2*4 for m in range(args.size.bit_length()))
+            need(len(layers)+1<=256 and (len(layers)+1)*bytes_per_layer<=192*1024**2, 'texture layer/memory budget exceeded; lower --size')
+            rgba=image.convert('RGBA')
+            if rgba.size!=(args.size,args.size):
+                rgba=rgba.resize((args.size,args.size),Image.Resampling.LANCZOS)
+            cache[key]=len(layers);layers.append(rgba)
         return cache[key]
     def image_for(key):
         if key not in image_cache:
@@ -136,4 +140,4 @@ def compile_scene(args, asset_db=None, mesh_cache=None, image_cache=None, quiet=
     return report
 
 if __name__=='__main__':
-    ap=argparse.ArgumentParser();ap.add_argument('frame');ap.add_argument('assets',help='original data.zip with pak0/1/2');ap.add_argument('out');ap.add_argument('--tiles');ap.add_argument('--overrides',action='append',default=[]);ap.add_argument('--preview-texture',help='explicit approximate material for uncaptured tiles');ap.add_argument('--size',type=int,choices=(128,256,512,1024),default=512);compile_scene(ap.parse_args())
+    ap=argparse.ArgumentParser();ap.add_argument('frame');ap.add_argument('assets',help='original data.zip with pak0/1/2');ap.add_argument('out');ap.add_argument('--tiles');ap.add_argument('--overrides',action='append',default=[]);ap.add_argument('--preview-texture',help='explicit approximate material for uncaptured tiles');ap.add_argument('--size',type=int,choices=(128,256,512,1024),default=1024);compile_scene(ap.parse_args())
