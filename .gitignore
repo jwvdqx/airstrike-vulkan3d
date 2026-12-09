@@ -1,0 +1,12 @@
+build/
+__pycache__/
+*.asvk
+*.astx
+*.asvs
+*.asld
+*.ppm
+*.spv
+*.exe
+*.zip
+data/
+game.log

@@ -1,0 +1,3 @@
+#include "../src/frame.hpp"
+#include <iostream>
+int main(int argc,char** argv){try{require(argc==2,"fixture required");auto f=readFrame(argv[1]);require(f.triangles.size()==size_t(f.h.height-1)*64*3,"triangle count");require(f.triangles[0]==33&&f.triangles[1]==0&&f.triangles[2]==34&&f.triangles[3]==34&&f.triangles[4]==0&&f.triangles[5]==1,"first strip winding");float identity[16]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};auto c=vulkanProjection(identity);require(c[5]==-1&&c[10]==.5f&&c[14]==.5f&&c[15]==1,"clip conversion");std::cout<<"Native strip topology, alternating winding, clip-space conversion: PASS\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}
